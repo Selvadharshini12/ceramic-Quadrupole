@@ -19,6 +19,7 @@ import {
 } from "./collision.js";
 import { getLevelConfig } from "./levels.js";
 import { TrailingShadow, ThermalCrackSystem } from "./hazards.js";
+import { AudioEngine } from "./audio.js";
 
 export const GAME_STATES = Object.freeze({
   MAIN_MENU: "MAIN_MENU",
@@ -100,6 +101,7 @@ export class CeramicQuadrupoleGame {
     this.warningMessage = "";
 
     this.particles = new ParticleSystem();
+    this.audio = new AudioEngine();
     this.backdrops = {
       kiln1: createKilnBackdrop(width, height, "kiln1"),
       kiln2: createKilnBackdrop(width, height, "kiln2")
@@ -133,6 +135,8 @@ export class CeramicQuadrupoleGame {
     });
 
     this.menu.setLevel2Unlocked(this.level2Unlocked);
+    this.menu.setMuteLabel(this.audio.muted);
+    this.hud.setMuteState(this.audio.muted);
     this.menu.showState(this.state);
     this.hud.hide();
   }
@@ -178,7 +182,9 @@ export class CeramicQuadrupoleGame {
   }
 
   toggleMute() {
-    // Wired to Web Audio synthesizer in Milestone 23.
+    const muted = this.audio.toggleMute();
+    this.menu.setMuteLabel(muted);
+    this.hud.setMuteState(muted);
   }
 
   transitionTo(nextState, payload = {}) {
@@ -348,6 +354,7 @@ export class CeramicQuadrupoleGame {
     }
 
     if (assembly.alternateAll()) {
+      this.audio.playPolaritySwitch(false);
       this.energy = Math.max(0, this.energy - res.switchEnergyCost);
       this.temperature = Math.min(res.tempMax, this.temperature + res.switchHeat);
       this.polaritySwitches += 1;
@@ -394,6 +401,7 @@ export class CeramicQuadrupoleGame {
     });
     const target = this.assemblies[index];
     if (target && node) {
+      this.audio.playNodeSelect();
       target.triggerNodePulse(node);
       this.particles.spawnRing(node.x, node.y, "#ffcf7d", 14);
     }
@@ -421,6 +429,7 @@ export class CeramicQuadrupoleGame {
         }
         this.#selectAssembly(i);
         if (assembly.togglePole(pole)) {
+          this.audio.playPolaritySwitch(true);
           this.energy = Math.max(0, this.energy - res.poleToggleEnergyCost);
           this.temperature = Math.min(res.tempMax, this.temperature + res.poleToggleHeat);
           this.polaritySwitches += 1;
@@ -466,6 +475,7 @@ export class CeramicQuadrupoleGame {
   }
 
   #triggerGameOver(reason) {
+    this.audio.playGameOver();
     this.triggerShake(8, 0.4);
     this.transitionTo(GAME_STATES.GAME_OVER, {
       reason,
@@ -474,6 +484,7 @@ export class CeramicQuadrupoleGame {
   }
 
   #triggerLevelComplete() {
+    this.audio.playVictory();
     const stats = this.#buildStats();
     if (this.activeLevelId === 1) {
       const newlyUnlocked = !this.level2Unlocked;
@@ -578,6 +589,7 @@ export class CeramicQuadrupoleGame {
 
       const hit = resolveIonTubeCollision(ion, cfg.tube, cfg.tubeHalfWidth, 0.62);
       if (hit.collided && ion.hitCooldown <= 0 && hit.impactSpeed > 26) {
+        this.audio.playWallHit();
         ion.hitCooldown = 0.28;
         ion.wallHits += 1;
         this.wallCollisions += 1;
@@ -596,6 +608,7 @@ export class CeramicQuadrupoleGame {
         this.ions.ions.splice(i, 1);
         this.ions.triggerCollectorPulse();
         this.captures += 1;
+        this.audio.playCapture(this.captures / Math.max(1, cfg.targetCaptures));
         this.stability = Math.min(100, this.stability + 2.2);
         this.particles.spawnBurst(cfg.collector.x, cfg.collector.y, {
           count: 16,
@@ -626,6 +639,7 @@ export class CeramicQuadrupoleGame {
       const sRes = this.shadow.update(dt, this.simTime, this.player);
       this.shadowVignette = sRes.warning ? (sRes.warningLevel || 0.35) : Math.max(0, this.shadowVignette - dt * 2.5);
       if (sRes.hit) {
+        this.audio.playShadowHit();
         this.shadowHits += 1;
         this.player.triggerHurt();
         this.triggerShake(8.5, 0.34);
@@ -651,6 +665,7 @@ export class CeramicQuadrupoleGame {
     if (cfg.hazards?.cracksEnabled) {
       const cRes = this.cracks.update(dt, this.player, this.ions.ions, this.stageIndex);
       if (cRes.playerContact) {
+        this.audio.playCrackSizzle();
         this.player.triggerHurt();
         this.triggerShake(5.5, 0.2);
         this.stability = Math.max(0, this.stability - 12);
@@ -716,6 +731,7 @@ export class CeramicQuadrupoleGame {
     const stage = cfg.stages[this.stageIndex];
     if (stage && this.captures >= stage.capturesRequired && this.stageIndex < cfg.stages.length - 1) {
       this.stageIndex += 1;
+      this.audio.playStageAdvance();
       const next = cfg.stages[this.stageIndex];
       this.showBanner(next.message || `Stage ${this.stageIndex + 1}: ${next.name}`, 3.2);
       this.particles.spawnRing(cfg.source.x, cfg.source.y, "#ffcf7d", 22);
@@ -808,6 +824,17 @@ export class CeramicQuadrupoleGame {
       this.ions.renderIons(ctx);
       this.shadow.render(ctx, this.player);
       this.player.render(ctx);
+
+      // Subtle thermal overheat edge shimmer when kiln approaches danger threshold
+      const heatPct = (this.temperature - cfg.resources.tempMin) / Math.max(1, cfg.resources.tempMax - cfg.resources.tempMin);
+      if (heatPct > 0.62) {
+        const edge = Math.min(0.28, (heatPct - 0.62) * 0.72);
+        const heatRim = ctx.createRadialGradient(width / 2, height / 2, width * 0.28, width / 2, height / 2, width * 0.64);
+        heatRim.addColorStop(0, "rgba(255, 92, 26, 0)");
+        heatRim.addColorStop(1, `rgba(255, 84, 24, ${edge})`);
+        ctx.fillStyle = heatRim;
+        ctx.fillRect(0, 0, width, height);
+      }
 
       // Subtle red proximity vignette when shadow echo closes in
       if (this.shadowVignette > 0.04) {
