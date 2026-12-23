@@ -18,6 +18,7 @@ import {
   resolveIonTubeCollision
 } from "./collision.js";
 import { getLevelConfig } from "./levels.js";
+import { TrailingShadow, ThermalCrackSystem } from "./hazards.js";
 
 export const GAME_STATES = Object.freeze({
   MAIN_MENU: "MAIN_MENU",
@@ -77,6 +78,10 @@ export class CeramicQuadrupoleGame {
     this.assemblies = [];
     this.activeAssemblyIndex = 0;
     this.activeForceLines = [];
+    this.shadow = new TrailingShadow();
+    this.cracks = new ThermalCrackSystem();
+    this.shadowVignette = 0;
+    this.shadowHits = 0;
 
     // Resource & telemetry counters
     this.stability = 100;
@@ -231,6 +236,10 @@ export class CeramicQuadrupoleGame {
     this.player.reset(cfg.playerStart.x, cfg.playerStart.y);
     this.ions.reset(0.55);
     this.particles.clearTransient();
+    this.shadow.reset(cfg.hazards);
+    this.cracks.reset(cfg.hazards);
+    this.shadowVignette = 0;
+    this.shadowHits = 0;
 
     this.assemblies = cfg.quadrupoles.map((q) => new QuadrupoleAssembly(q));
     this.activeAssemblyIndex = 0;
@@ -607,11 +616,73 @@ export class CeramicQuadrupoleGame {
       }
     }
 
+    // 4b. Update Level 2 hazards (3-second trailing shadow & thermal cracks)
+    let lethalReason = "";
+    if (cfg.hazards?.shadowEnabled) {
+      const sRes = this.shadow.update(dt, this.simTime, this.player);
+      this.shadowVignette = sRes.warning ? (sRes.warningLevel || 0.35) : Math.max(0, this.shadowVignette - dt * 2.5);
+      if (sRes.hit) {
+        this.shadowHits += 1;
+        this.player.triggerHurt();
+        this.triggerShake(8.5, 0.34);
+        this.stability = Math.max(0, this.stability - 28);
+        this.temperature = Math.min(res.tempMax, this.temperature + 55);
+        this.particles.spawnBurst(this.player.x, this.player.y, {
+          count: 20,
+          color: "#ff4e3b",
+          speedMin: 60,
+          speedMax: 210
+        });
+        this.showBanner("SHADOW CONTACT! Keep moving away from your 3s trail!", 1.9);
+        if (this.stability <= 0 || this.shadowHits >= 3) {
+          lethalReason = "Overwhelmed by your 3-second trailing shadow echo.";
+        }
+      } else if (sRes.warning) {
+        warnings.unshift("SHADOW ECHO CLOSING IN");
+      }
+    } else {
+      this.shadowVignette = 0;
+    }
+
+    if (cfg.hazards?.cracksEnabled) {
+      const cRes = this.cracks.update(dt, this.player, this.ions.ions, this.stageIndex);
+      if (cRes.playerContact) {
+        this.player.triggerHurt();
+        this.triggerShake(5.5, 0.2);
+        this.stability = Math.max(0, this.stability - 12);
+        this.temperature = Math.min(res.tempMax, this.temperature + 28);
+        this.particles.spawnBurst(this.player.x, this.player.y, {
+          count: 14,
+          color: "#ff8c2c",
+          speedMin: 45,
+          speedMax: 160
+        });
+        warnings.unshift("THERMAL CRACK BURN — REPOSITION!");
+        if (this.stability <= 0) {
+          lethalReason = "Thermal fissures shattered the kiln chamber containment.";
+        }
+      }
+      for (const hit of cRes.ionHits) {
+        this.stability = Math.max(0, this.stability - 5.5);
+        this.particles.spawnBurst(hit.x, hit.y, {
+          count: 8,
+          color: "#ffaa42",
+          speedMin: 35,
+          speedMax: 120
+        });
+      }
+      if (cRes.warning && warnings.length === 0) {
+        warnings.push("THERMAL CRACKS ACTIVE");
+      }
+    }
+
     this.warningMessage = warnings[0] || "";
     this.#syncHud();
 
     // 5. Check failure conditions
-    if (this.stability <= 0) {
+    if (lethalReason) {
+      this.#triggerGameOver(lethalReason);
+    } else if (this.stability <= 0) {
       this.#triggerGameOver("Ion stability collapsed to zero inside the chamber.");
     } else if (this.temperature >= res.tempMax) {
       this.#triggerGameOver("Critical kiln overheat cracked the ceramic containment vessel.");
@@ -704,6 +775,7 @@ export class CeramicQuadrupoleGame {
 
     if (inGameScene) {
       const cfg = this.levelConfig;
+      this.cracks.render(ctx, this.simTime);
       renderCeramicTube(ctx, cfg.tube, cfg.tubeHalfWidth, cfg.theme);
       this.ions.renderEmitterAndCollector(ctx, cfg.source, cfg.collector, this.simTime);
 
@@ -730,7 +802,17 @@ export class CeramicQuadrupoleGame {
       }
 
       this.ions.renderIons(ctx);
+      this.shadow.render(ctx, this.player);
       this.player.render(ctx);
+
+      // Subtle red proximity vignette when shadow echo closes in
+      if (this.shadowVignette > 0.04) {
+        const vig = ctx.createRadialGradient(width / 2, height / 2, width * 0.25, width / 2, height / 2, width * 0.65);
+        vig.addColorStop(0, "rgba(255, 42, 32, 0)");
+        vig.addColorStop(1, `rgba(255, 42, 32, ${this.shadowVignette * 0.32})`);
+        ctx.fillStyle = vig;
+        ctx.fillRect(0, 0, width, height);
+      }
 
       if (this.stageBannerTimer > 0 && this.#isPlaying()) {
         this.#renderStageBanner(ctx, this.stageBannerText, Math.min(1, this.stageBannerTimer * 1.8));
