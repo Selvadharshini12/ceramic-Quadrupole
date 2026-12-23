@@ -1,6 +1,7 @@
 // js/game.js — Main rAF loop, delta-time clamping, and validated state machine.
 
 import { MenuController } from "./menu.js";
+import { ParticleSystem, createKilnBackdrop } from "./particles.js";
 
 export const GAME_STATES = Object.freeze({
   MAIN_MENU: "MAIN_MENU",
@@ -51,6 +52,12 @@ export class CeramicQuadrupoleGame {
     this.lastFrameTime = 0;
     this.ambientTime = 0;
     this.destroyed = false;
+
+    this.particles = new ParticleSystem();
+    this.backdrops = {
+      kiln1: createKilnBackdrop(width, height, "kiln1"),
+      kiln2: createKilnBackdrop(width, height, "kiln2")
+    };
 
     this.menu = new MenuController({
       onAction: (action, level) => this.handleMenuAction(action, level)
@@ -206,34 +213,54 @@ export class CeramicQuadrupoleGame {
 
   update(dt) {
     this.ambientTime += dt;
+    this.particles.update(dt, this.activeLevelId === 2 ? 0.48 : 0.22);
   }
 
   render() {
     const { ctx, width, height, ambientTime } = this;
-    const bg = ctx.createRadialGradient(
+    const backdrop = this.activeLevelId === 2 && this.state.startsWith("L2")
+      ? this.backdrops.kiln2
+      : this.backdrops.kiln1;
+    ctx.drawImage(backdrop, 0, 0, width, height);
+
+    // Subtle breathing thermal wash
+    const breathe = 0.05 + 0.03 * Math.sin(ambientTime * 1.4);
+    const glow = ctx.createRadialGradient(
       width * 0.5,
       height * 0.5,
-      40,
+      80,
       width * 0.5,
       height * 0.5,
-      width * 0.72
+      width * 0.56
     );
-    bg.addColorStop(0, "#2c1e16");
-    bg.addColorStop(0.55, "#17110e");
-    bg.addColorStop(1, "#0b0807");
-    ctx.fillStyle = bg;
+    glow.addColorStop(0, `rgba(255, 134, 48, ${breathe})`);
+    glow.addColorStop(1, "rgba(0, 0, 0, 0)");
+    ctx.fillStyle = glow;
     ctx.fillRect(0, 0, width, height);
 
-    // Subtle calibration ring placeholder until Milestone 05 kiln scene.
-    const pulse = 0.5 + 0.5 * Math.sin(ambientTime * 1.8);
-    ctx.save();
-    ctx.translate(width / 2, height / 2);
-    ctx.strokeStyle = `rgba(63, 240, 255, ${0.14 + pulse * 0.12})`;
-    ctx.lineWidth = 2;
-    ctx.beginPath();
-    ctx.arc(0, 0, 150 + pulse * 8, 0, Math.PI * 2);
-    ctx.stroke();
-    ctx.restore();
+    this.particles.renderEmbers(ctx, 1);
+
+    // Decorative rotating ceramic reticle in menu states
+    if (this.state === GAME_STATES.MAIN_MENU || this.state === GAME_STATES.LEVEL_SELECT) {
+      ctx.save();
+      ctx.translate(width / 2, height / 2);
+      ctx.rotate(ambientTime * 0.08);
+      ctx.strokeStyle = "rgba(63, 240, 255, 0.14)";
+      ctx.lineWidth = 1.6;
+      for (let i = 0; i < 4; i++) {
+        ctx.rotate(Math.PI / 2);
+        ctx.beginPath();
+        ctx.arc(0, 0, 250, -0.45, 0.45);
+        ctx.stroke();
+        ctx.fillStyle = i % 2 === 0 ? "rgba(255, 128, 56, 0.42)" : "rgba(75, 168, 255, 0.42)";
+        ctx.beginPath();
+        ctx.arc(250, 0, 6, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.restore();
+    }
+
+    this.particles.renderParticles(ctx);
   }
 
   destroy() {
