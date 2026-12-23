@@ -32,6 +32,7 @@ export class QuadrupoleAssembly {
       ...n,
       radius: n.radius ?? 22,
       selected: false,
+      inRange: false,
       pulse: 0
     }));
   }
@@ -110,12 +111,15 @@ export class QuadrupoleAssembly {
     return null;
   }
 
-  update(dt) {
+  update(dt, playerPos = null) {
     this.pulsePhase += dt * (this.active ? 3.2 : 1.7);
     if (this.switchFlash > 0) this.switchFlash = Math.max(0, this.switchFlash - dt * 2.8);
     if (this.switchCooldown > 0) this.switchCooldown = Math.max(0, this.switchCooldown - dt);
     for (const node of this.controlNodes) {
       if (node.pulse > 0) node.pulse = Math.max(0, node.pulse - dt * 2.6);
+      node.inRange = playerPos
+        ? Math.hypot(playerPos.x - node.x, playerPos.y - node.y) <= 130
+        : false;
     }
   }
 
@@ -206,11 +210,11 @@ export class QuadrupoleAssembly {
       ctx.stroke();
     }
 
-    // Assembly label tag
+    // Assembly label tag with active badge
     ctx.font = '700 11px "Cascadia Code", Consolas, monospace';
     ctx.textAlign = "center";
     ctx.fillStyle = this.active ? "#ffcf7d" : "rgba(220, 198, 174, 0.65)";
-    ctx.fillText(this.label, this.x, this.y + this.radius + 36);
+    ctx.fillText(this.active ? `▸ ${this.label} [ACTIVE]` : this.label, this.x, this.y + this.radius + 36);
 
     ctx.restore();
   }
@@ -301,10 +305,12 @@ export class QuadrupoleAssembly {
     ctx.translate(node.x, node.y);
 
     // Outer interact ring
-    ctx.strokeStyle = this.active
-      ? `rgba(63, 240, 255, ${0.42 + pulse * 0.35})`
-      : "rgba(217, 145, 102, 0.35)";
-    ctx.lineWidth = 2;
+    ctx.strokeStyle = node.inRange
+      ? `rgba(255, 207, 125, ${0.72 + pulse * 0.28})`
+      : this.active
+        ? `rgba(63, 240, 255, ${0.42 + pulse * 0.35})`
+        : "rgba(217, 145, 102, 0.35)";
+    ctx.lineWidth = node.inRange ? 3 : 2;
     ctx.beginPath();
     ctx.arc(0, 0, node.radius + 5 + node.pulse * 8, 0, Math.PI * 2);
     ctx.stroke();
@@ -330,6 +336,19 @@ export class QuadrupoleAssembly {
     ctx.textAlign = "center";
     ctx.textBaseline = "middle";
     ctx.fillText(node.label || "CTRL", 0, 1);
+
+    if (node.inRange) {
+      ctx.fillStyle = "rgba(18, 12, 9, 0.9)";
+      ctx.strokeStyle = "#ffcf7d";
+      ctx.lineWidth = 1.2;
+      ctx.beginPath();
+      ctx.roundRect(-24, -node.radius - 26, 48, 18, 6);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = "#ffcf7d";
+      ctx.font = '700 10px "Cascadia Code", Consolas, monospace';
+      ctx.fillText("PRESS E", 0, -node.radius - 17);
+    }
 
     ctx.restore();
   }

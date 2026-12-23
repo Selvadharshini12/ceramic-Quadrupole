@@ -497,7 +497,7 @@ export class CeramicQuadrupoleGame {
     }
 
     for (const assembly of this.assemblies) {
-      assembly.update(dt);
+      assembly.update(dt, this.player);
     }
 
     // Play a short celebratory resonance animation before transitioning to Victory.
