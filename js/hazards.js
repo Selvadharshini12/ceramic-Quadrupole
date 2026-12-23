@@ -1,6 +1,6 @@
 // js/hazards.js — Level 2 hazards: 3-second Trailing Shadow and dynamic Thermal Cracks.
 
-import { circlesOverlap } from "./collision.js";
+import { circlesOverlap, pointToSegmentDistance } from "./collision.js";
 
 export class TrailingShadow {
   constructor(config = {}) {
@@ -170,21 +170,220 @@ export class TrailingShadow {
 }
 
 export class ThermalCrackSystem {
-  constructor() {
+  constructor(config = {}) {
     this.enabled = false;
+    this.anchors = [];
     this.cracks = [];
+    this.spawnInterval = 8.5;
+    this.maxActiveCracks = 3;
+    this.spawnTimer = 3.5;
+    this.anchorCursor = 0;
+    this.nextId = 1;
+    this.reset(config);
   }
 
-  reset() {
+  reset(config = {}) {
+    this.enabled = Boolean(config.cracksEnabled);
+    this.anchors = Array.isArray(config.crackAnchors) ? config.crackAnchors : [];
+    this.spawnInterval = config.crackSpawnInterval ?? 8.5;
+    this.maxActiveCracks = config.maxActiveCracks ?? 3;
+    this.spawnTimer = 3.2;
+    this.anchorCursor = 0;
     this.cracks.length = 0;
   }
 
-  update() {
-    // Completed in Milestone 20.
-    return { playerContact: false, ionHits: [] };
+  spawnNextCrack() {
+    if (!this.enabled || this.anchors.length === 0) return null;
+    const anchor = this.anchors[this.anchorCursor % this.anchors.length];
+    this.anchorCursor += 1;
+
+    // Build deterministic jagged fissure waypoints between (x1,y1) and (x2,y2).
+    const segments = 6;
+    const dx = anchor.x2 - anchor.x1;
+    const dy = anchor.y2 - anchor.y1;
+    const len = Math.max(1, Math.hypot(dx, dy));
+    const nx = -dy / len;
+    const ny = dx / len;
+    const points = [];
+    for (let i = 0; i <= segments; i++) {
+      const f = i / segments;
+      const jitter = i === 0 || i === segments ? 0 : Math.sin(i * 2.4 + this.nextId) * 14;
+      points.push({
+        x: anchor.x1 + dx * f + nx * jitter,
+        y: anchor.y1 + dy * f + ny * jitter
+      });
+    }
+
+    const crack = {
+      id: this.nextId++,
+      points,
+      phase: "telegraph", // telegraph -> active -> fading
+      timer: 0,
+      telegraphDuration: 1.85,
+      activeDuration: 7.0,
+      fadeDuration: 1.4,
+      spread: 0,
+      width: 11,
+      alpha: 1,
+      playerHitCooldown: 0
+    };
+    this.cracks.push(crack);
+    return crack;
   }
 
-  render() {
-    // Completed in Milestone 20.
+  update(dt, player, ions = [], stageIndex = 0) {
+    if (!this.enabled) return { playerContact: false, ionHits: [], warning: false };
+
+    const stageSpeed = 1 + stageIndex * 0.22;
+    this.spawnTimer -= dt * stageSpeed;
+    if (this.spawnTimer <= 0 && this.cracks.length < this.maxActiveCracks + (stageIndex >= 2 ? 1 : 0)) {
+      this.spawnNextCrack();
+      this.spawnTimer = this.spawnInterval / stageSpeed;
+    }
+
+    let playerContact = false;
+    let telegraphWarning = false;
+    const ionHits = [];
+
+    for (let i = this.cracks.length - 1; i >= 0; i--) {
+      const c = this.cracks[i];
+      c.timer += dt;
+      if (c.playerHitCooldown > 0) c.playerHitCooldown = Math.max(0, c.playerHitCooldown - dt);
+
+      if (c.phase === "telegraph") {
+        telegraphWarning = true;
+        c.alpha = 0.4 + 0.5 * Math.abs(Math.sin(c.timer * 7));
+        if (c.timer >= c.telegraphDuration) {
+          c.phase = "active";
+          c.timer = 0;
+          c.alpha = 1;
+        }
+        continue;
+      }
+
+      if (c.phase === "active") {
+        // Gradually spread the fissure from one end to the other.
+        c.spread = Math.min(1, c.spread + dt * 0.42 * stageSpeed);
+        if (c.timer >= c.activeDuration) {
+          c.phase = "fading";
+          c.timer = 0;
+        }
+      } else if (c.phase === "fading") {
+        c.alpha = Math.max(0, 1 - c.timer / c.fadeDuration);
+        if (c.timer >= c.fadeDuration) {
+          this.cracks.splice(i, 1);
+          continue;
+        }
+      }
+
+      // Active collision checks against spread portion of fissure
+      const maxSeg = Math.max(1, Math.floor((c.points.length - 1) * Math.max(0.15, c.spread)));
+      if (c.phase === "active" && c.playerHitCooldown <= 0) {
+        for (let s = 0; s < maxSeg; s++) {
+          const d = pointToSegmentDistance(
+            player.x,
+            player.y,
+            c.points[s].x,
+            c.points[s].y,
+            c.points[s + 1].x,
+            c.points[s + 1].y
+          );
+          if (d.dist <= player.radius + c.width * 0.65) {
+            playerContact = true;
+            c.playerHitCooldown = 0.55;
+            break;
+          }
+        }
+      }
+
+      if (c.phase === "active") {
+        for (const ion of ions) {
+          for (let s = 0; s < maxSeg; s++) {
+            const d = pointToSegmentDistance(
+              ion.x,
+              ion.y,
+              c.points[s].x,
+              c.points[s].y,
+              c.points[s + 1].x,
+              c.points[s + 1].y
+            );
+            if (d.dist <= ion.radius + c.width * 0.7 && ion.hitCooldown <= 0) {
+              ionHits.push({ ion, x: d.x, y: d.y });
+              ion.hitCooldown = 0.35;
+              break;
+            }
+          }
+        }
+      }
+    }
+
+    return { playerContact, ionHits, warning: telegraphWarning || this.cracks.some((c) => c.phase === "active") };
+  }
+
+  render(ctx, simTime = 0) {
+    if (!this.enabled || this.cracks.length === 0) return;
+
+    ctx.save();
+    ctx.lineCap = "round";
+    ctx.lineJoin = "round";
+
+    for (const c of this.cracks) {
+      if (c.phase === "telegraph") {
+        ctx.strokeStyle = `rgba(255, 118, 42, ${c.alpha * 0.72})`;
+        ctx.lineWidth = 3;
+        ctx.setLineDash([8, 8]);
+        ctx.beginPath();
+        ctx.moveTo(c.points[0].x, c.points[0].y);
+        for (let i = 1; i < c.points.length; i++) {
+          ctx.lineTo(c.points[i].x, c.points[i].y);
+        }
+        ctx.stroke();
+        ctx.setLineDash([]);
+        continue;
+      }
+
+      const maxFloat = (c.points.length - 1) * c.spread;
+      const whole = Math.floor(maxFloat);
+      const frac = maxFloat - whole;
+      const traceSpread = () => {
+        ctx.beginPath();
+        ctx.moveTo(c.points[0].x, c.points[0].y);
+        for (let i = 1; i <= whole; i++) {
+          ctx.lineTo(c.points[i].x, c.points[i].y);
+        }
+        if (whole < c.points.length - 1 && frac > 0) {
+          const a = c.points[whole];
+          const b = c.points[whole + 1];
+          ctx.lineTo(a.x + (b.x - a.x) * frac, a.y + (b.y - a.y) * frac);
+        }
+      };
+
+      const flicker = 0.85 + 0.15 * Math.sin(simTime * 16 + c.id);
+
+      // Broad orange-red magma heat bloom
+      traceSpread();
+      ctx.strokeStyle = `rgba(255, 68, 22, ${0.28 * c.alpha * flicker})`;
+      ctx.lineWidth = 28;
+      ctx.stroke();
+
+      // Dark fractured ceramic edge
+      traceSpread();
+      ctx.strokeStyle = `rgba(42, 10, 6, ${0.9 * c.alpha})`;
+      ctx.lineWidth = c.width + 4;
+      ctx.stroke();
+
+      // Incandescent inner core
+      traceSpread();
+      ctx.strokeStyle = `rgba(255, 132, 36, ${0.95 * c.alpha})`;
+      ctx.lineWidth = 5.5;
+      ctx.stroke();
+
+      traceSpread();
+      ctx.strokeStyle = `rgba(255, 236, 178, ${0.85 * c.alpha * flicker})`;
+      ctx.lineWidth = 1.8;
+      ctx.stroke();
+    }
+
+    ctx.restore();
   }
 }
