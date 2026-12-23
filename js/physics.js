@@ -93,7 +93,69 @@ export function integrateIonMotion(ion, dt, centerline, extraForce = { x: 0, y: 
   return nearest;
 }
 
-export function computeQuadrupoleFieldForce() {
-  // Placeholder hook completed in Milestone 13 with full N/S/E/W Coulomb vectors.
-  return { x: 0, y: 0, contributingPoles: 0 };
+export function computeQuadrupoleFieldForce(ion, assemblies = [], energyRatio = 1) {
+  let fx = 0;
+  let fy = 0;
+  let contributingPoles = 0;
+  const activeLines = [];
+
+  // Field potency smoothly drops if the operator depletes field energy.
+  const powerScale = 0.25 + 0.75 * Math.max(0, Math.min(1, energyRatio));
+
+  for (const assembly of assemblies) {
+    const dxCenter = ion.x - assembly.x;
+    const dyCenter = ion.y - assembly.y;
+    const distCenter = Math.hypot(dxCenter, dyCenter);
+    if (distCenter > assembly.fieldRange * 1.15) continue;
+
+    const rangeFalloff = 1 - Math.min(1, distCenter / (assembly.fieldRange * 1.15));
+    const polePositions = assembly.getPolePositions();
+    const poleKeys = ["N", "E", "S", "W"];
+
+    for (const key of poleKeys) {
+      const polePos = polePositions[key];
+      const poleSign = assembly.poles[key];
+      const dx = ion.x - polePos.x;
+      const dy = ion.y - polePos.y;
+      const distSq = dx * dx + dy * dy + 900; // Softened core avoids infinity singularity
+      const dist = Math.sqrt(distSq);
+
+      // Like charges repel (+ * + => positive outward vector), opposite attract.
+      const directionSign = ion.charge * poleSign;
+      const strength = (assembly.fieldStrength * 1350 * powerScale * rangeFalloff) / distSq;
+      const pfx = (dx / dist) * strength * directionSign;
+      const pfy = (dy / dist) * strength * directionSign;
+
+      fx += pfx;
+      fy += pfy;
+      contributingPoles += 1;
+
+      if (dist < assembly.radius * 1.35 && Math.hypot(pfx, pfy) > 28) {
+        activeLines.push({
+          x1: polePos.x,
+          y1: polePos.y,
+          x2: ion.x,
+          y2: ion.y,
+          repulsive: directionSign > 0
+        });
+      }
+    }
+
+    // Gentle quadrupole balancing centering factor when N/S & E/W alternate properly.
+    const balance = typeof assembly.getBalanceRatio === "function" ? assembly.getBalanceRatio() : 1;
+    if (balance >= 0.99 && distCenter < assembly.radius) {
+      fx -= dxCenter * 0.22 * powerScale;
+      fy -= dyCenter * 0.22 * powerScale;
+    }
+  }
+
+  // Clamp maximum instantaneous electrostatic acceleration for fair playability.
+  const mag = Math.hypot(fx, fy);
+  const maxForce = 290;
+  if (mag > maxForce) {
+    fx = (fx / mag) * maxForce;
+    fy = (fy / mag) * maxForce;
+  }
+
+  return { x: fx, y: fy, contributingPoles, activeLines };
 }
