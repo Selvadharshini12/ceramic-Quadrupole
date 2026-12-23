@@ -15,6 +15,7 @@ export class QuadrupoleAssembly {
     this.active = Boolean(config.active);
     this.pulsePhase = Math.random() * Math.PI * 2;
     this.switchFlash = 0;
+    this.switchCooldown = 0;
     this.hoveredPole = null;
 
     // Initial quadrupole polarity: alternating N/S (+) and E/W (-).
@@ -38,10 +39,45 @@ export class QuadrupoleAssembly {
   reset() {
     this.poles = { ...this.initialPolarity };
     this.switchFlash = 0;
+    this.switchCooldown = 0;
     this.hoveredPole = null;
     for (const node of this.controlNodes) {
       node.pulse = 0;
       node.selected = false;
+    }
+  }
+
+  alternateAll() {
+    if (this.switchCooldown > 0) return false;
+    for (const key of POLE_ORDER) {
+      this.poles[key] *= -1;
+    }
+    this.switchFlash = 1;
+    this.switchCooldown = 0.09;
+    return true;
+  }
+
+  togglePole(poleKey) {
+    if (!POLE_ORDER.includes(poleKey)) return false;
+    this.poles[poleKey] *= -1;
+    this.switchFlash = 0.85;
+    return true;
+  }
+
+  getBalanceRatio() {
+    // Returns 1 when dipole pairs alternate cleanly (+,-,+,-), lower when imbalanced.
+    const sum = this.poles.N + this.poles.E + this.poles.S + this.poles.W;
+    return 1 - Math.abs(sum) / 4;
+  }
+
+  getPoleSnapshot() {
+    return { ...this.poles };
+  }
+
+  triggerNodePulse(node) {
+    if (node) {
+      node.pulse = 1;
+      node.selected = true;
     }
   }
 
@@ -77,6 +113,7 @@ export class QuadrupoleAssembly {
   update(dt) {
     this.pulsePhase += dt * (this.active ? 3.2 : 1.7);
     if (this.switchFlash > 0) this.switchFlash = Math.max(0, this.switchFlash - dt * 2.8);
+    if (this.switchCooldown > 0) this.switchCooldown = Math.max(0, this.switchCooldown - dt);
     for (const node of this.controlNodes) {
       if (node.pulse > 0) node.pulse = Math.max(0, node.pulse - dt * 2.6);
     }
@@ -153,9 +190,20 @@ export class QuadrupoleAssembly {
       this.#renderControlNode(ctx, node);
     }
 
-    // Draw the four ceramic electrodes (N/E/S/W)
+    // Draw the four ceramic electrodes (N/E/S/W) and inward/outward field arrows
     for (const key of POLE_ORDER) {
+      this.#renderForceChevron(ctx, key, positions[key], this.poles[key]);
       this.#renderPole(ctx, key, positions[key], this.poles[key]);
+    }
+
+    // Brief switching shock ring
+    if (this.switchFlash > 0.05) {
+      const expand = (1 - this.switchFlash) * 44;
+      ctx.strokeStyle = `rgba(63, 240, 255, ${this.switchFlash * 0.65})`;
+      ctx.lineWidth = 2.6 * this.switchFlash;
+      ctx.beginPath();
+      ctx.arc(this.x, this.y, this.radius + expand, 0, Math.PI * 2);
+      ctx.stroke();
     }
 
     // Assembly label tag
@@ -164,6 +212,33 @@ export class QuadrupoleAssembly {
     ctx.fillStyle = this.active ? "#ffcf7d" : "rgba(220, 198, 174, 0.65)";
     ctx.fillText(this.label, this.x, this.y + this.radius + 36);
 
+    ctx.restore();
+  }
+
+  #renderForceChevron(ctx, key, pos, sign) {
+    // Positive (+) pushes (+) ions away from electrode (toward center); negative (-) pulls toward electrode.
+    const dx = this.x - pos.x;
+    const dy = this.y - pos.y;
+    const len = Math.max(1, Math.hypot(dx, dy));
+    const ux = dx / len;
+    const uy = dy / len;
+    const dist = this.poleRadius + 18 + Math.sin(this.pulsePhase * 2) * 3;
+    const cx = pos.x + ux * dist;
+    const cy = pos.y + uy * dist;
+    const angle = Math.atan2(uy * sign, ux * sign);
+
+    ctx.save();
+    ctx.translate(cx, cy);
+    ctx.rotate(angle);
+    ctx.strokeStyle = sign > 0 ? "rgba(255, 146, 72, 0.8)" : "rgba(92, 186, 255, 0.85)";
+    ctx.lineWidth = 2.2;
+    ctx.lineCap = "round";
+    ctx.lineJoin = "round";
+    ctx.beginPath();
+    ctx.moveTo(-5, -5);
+    ctx.lineTo(3, 0);
+    ctx.lineTo(-5, 5);
+    ctx.stroke();
     ctx.restore();
   }
 
