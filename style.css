@@ -1,0 +1,79 @@
+/* Ceramic Quadrupole (G1291) — Base tokens & viewport layout */
+:root {
+  --bg-obsidian: #0f0c0a;
+  --bg-kiln: #191411;
+  --bg-kiln-elev: #231b16;
+  --clay-dark: #5e2718;
+  --clay-mid: #8e3f27;
+  --clay-light: #be6643;
+  --clay-rim: #d99166;
+  --ion-cyan: #3ff0ff;
+  --ion-cyan-deep: #009fbe;
+  --field-blue: #4ba8ff;
+  --field-blue-deep: #1d69d8;
+  --amber: #ffaa3b;
+  --thermal-orange: #ff5b24;
+  --danger-red: #ff3e33;
+  --text-bone: #f5ebd9;
+  --text-muted: #c2ae98;
+  --border-glaze: rgba(217, 145, 102, 0.28);
+  --border-strong: rgba(255, 170, 59, 0.48);
+  --font-display: "Palatino Linotype", "Book Antiqua", Georgia, serif;
+  --font-ui: "Segoe UI", system-ui, -apple-system, sans-serif;
+  --font-mono: "Cascadia Code", "Consolas", ui-monospace, monospace;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: radial-gradient(circle at 50% 42%, #241913 0%, #100c09 70%, #090706 100%);
+  color: var(--text-bone);
+  font-family: var(--font-ui);
+  user-select: none;
+  -webkit-font-smoothing: antialiased;
+}
+
+.app-shell {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 12px;
+}
+
+.stage-frame {
+  position: relative;
+  width: min(100%, calc((100vh - 24px) * 16 / 9));
+  aspect-ratio: 16 / 9;
+  max-height: calc(100vh - 24px);
+  border-radius: 14px;
+  overflow: hidden;
+  background: var(--bg-kiln);
+  border: 1px solid rgba(217, 145, 102, 0.32);
+  box-shadow:
+    0 24px 70px rgba(0, 0, 0, 0.72),
+    0 0 0 1px rgba(255, 170, 59, 0.08) inset,
+    0 0 80px rgba(255, 91, 36, 0.08);
+}
+
+#game-canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+  cursor: crosshair;
+}
+
+.hidden {
+  display: none !important;
+}
