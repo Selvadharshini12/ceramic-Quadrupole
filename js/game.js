@@ -1,7 +1,23 @@
-// js/game.js — Main rAF loop, delta-time clamping, and validated state machine.
+// js/game.js — Main rAF loop, resource simulation, stage progression, and state machine.
 
 import { MenuController } from "./menu.js";
+import { HudController, formatClock } from "./hud.js";
 import { ParticleSystem, createKilnBackdrop } from "./particles.js";
+import { Player } from "./player.js";
+import { ControlsManager } from "./controls.js";
+import { QuadrupoleAssembly } from "./quadrupole.js";
+import { IonSystem } from "./ions.js";
+import {
+  computeQuadrupoleFieldForce,
+  getFirstSegmentDirection,
+  integrateIonMotion
+} from "./physics.js";
+import {
+  circlesOverlap,
+  renderCeramicTube,
+  resolveIonTubeCollision
+} from "./collision.js";
+import { getLevelConfig } from "./levels.js";
 
 export const GAME_STATES = Object.freeze({
   MAIN_MENU: "MAIN_MENU",
@@ -46,12 +62,37 @@ export class CeramicQuadrupoleGame {
     this.state = GAME_STATES.MAIN_MENU;
     this.previousState = null;
     this.activeLevelId = 1;
+    this.levelConfig = getLevelConfig(1);
     this.level2Unlocked = this.#loadUnlockState();
 
     this.rafId = null;
     this.lastFrameTime = 0;
     this.ambientTime = 0;
+    this.simTime = 0;
     this.destroyed = false;
+
+    // Gameplay simulation entities
+    this.player = new Player();
+    this.ions = new IonSystem(32);
+    this.assemblies = [];
+    this.activeAssemblyIndex = 0;
+    this.activeForceLines = [];
+
+    // Resource & telemetry counters
+    this.stability = 100;
+    this.energy = 100;
+    this.temperature = 410;
+    this.timeRemaining = 120;
+    this.captures = 0;
+    this.wallCollisions = 0;
+    this.polaritySwitches = 0;
+    this.stageIndex = 0;
+    this.stageBannerText = "";
+    this.stageBannerTimer = 0;
+    this.completionAnimTimer = 0;
+    this.shakeTimer = 0;
+    this.shakeStrength = 0;
+    this.warningMessage = "";
 
     this.particles = new ParticleSystem();
     this.backdrops = {
@@ -62,8 +103,33 @@ export class CeramicQuadrupoleGame {
     this.menu = new MenuController({
       onAction: (action, level) => this.handleMenuAction(action, level)
     });
+    this.hud = new HudController({
+      onMute: () => this.toggleMute(),
+      onRestart: () => this.restartCurrentLevel(),
+      onPause: () => this.togglePause()
+    });
+    this.controls = new ControlsManager({
+      canvas,
+      logicalWidth: width,
+      logicalHeight: height,
+      handlers: {
+        onAlternate: () => this.handleAlternatePolarity(),
+        onInteract: () => this.handleInteractNode(),
+        onPauseToggle: () => this.togglePause(),
+        onEscape: () => this.handleEscape(),
+        onRestart: () => {
+          if (this.#isPlaying() || this.state === GAME_STATES.PAUSE || this.state === GAME_STATES.GAME_OVER) {
+            this.restartCurrentLevel();
+          }
+        },
+        onPointerMove: (pt) => this.handlePointerMove(pt),
+        onCanvasClick: (pt) => this.handleCanvasClick(pt)
+      }
+    });
+
     this.menu.setLevel2Unlocked(this.level2Unlocked);
     this.menu.showState(this.state);
+    this.hud.hide();
   }
 
   #loadUnlockState() {
@@ -78,8 +144,12 @@ export class CeramicQuadrupoleGame {
     try {
       window.localStorage.setItem(UNLOCK_STORAGE_KEY, "1");
     } catch {
-      // Storage unavailable; unlock persists for this session.
+      // Session-only unlock if storage is restricted.
     }
+  }
+
+  #isPlaying() {
+    return this.state === GAME_STATES.L1_PLAY || this.state === GAME_STATES.L2_PLAY;
   }
 
   start() {
@@ -102,6 +172,10 @@ export class CeramicQuadrupoleGame {
     this.onResize?.();
   }
 
+  toggleMute() {
+    // Wired to Web Audio synthesizer in Milestone 23.
+  }
+
   transitionTo(nextState, payload = {}) {
     if (!GAME_STATES[nextState]) {
       console.warn(`Ignoring invalid state transition target: ${nextState}`);
@@ -119,21 +193,84 @@ export class CeramicQuadrupoleGame {
     }
 
     this.state = nextState;
+
     if (nextState === GAME_STATES.L1_PLAY || nextState === GAME_STATES.L2_PLAY) {
       this.menu.hideAll();
+      this.hud.show();
+    } else if (nextState === GAME_STATES.PAUSE || nextState === GAME_STATES.CONTROLS) {
+      this.controls.clearKeys();
+      this.menu.showState(nextState, payload);
     } else {
+      this.controls.clearKeys();
+      this.hud.hide();
       this.menu.showState(nextState, payload);
     }
     return true;
+  }
+
+  loadLevel(levelId) {
+    this.activeLevelId = levelId;
+    this.levelConfig = getLevelConfig(levelId);
+    const cfg = this.levelConfig;
+    const res = cfg.resources;
+
+    this.simTime = 0;
+    this.completionAnimTimer = 0;
+    this.captures = 0;
+    this.wallCollisions = 0;
+    this.polaritySwitches = 0;
+    this.stageIndex = 0;
+    this.stability = res.initialStability;
+    this.energy = res.initialEnergy;
+    this.temperature = res.initialTemp;
+    this.timeRemaining = cfg.timeLimit;
+    this.warningMessage = "";
+    this.shakeTimer = 0;
+    this.activeForceLines.length = 0;
+
+    this.player.reset(cfg.playerStart.x, cfg.playerStart.y);
+    this.ions.reset(0.55);
+    this.particles.clearTransient();
+
+    this.assemblies = cfg.quadrupoles.map((q) => new QuadrupoleAssembly(q));
+    this.activeAssemblyIndex = 0;
+    this.assemblies.forEach((a, idx) => {
+      a.active = idx === 0;
+    });
+
+    const firstStage = cfg.stages[0];
+    this.showBanner(firstStage?.message || `Stage 1: ${cfg.name}`, 3.6);
+    this.#syncHud();
+  }
+
+  restartCurrentLevel() {
+    this.loadLevel(this.activeLevelId);
+    this.transitionTo(this.activeLevelId === 1 ? GAME_STATES.L1_PLAY : GAME_STATES.L2_PLAY);
+  }
+
+  togglePause() {
+    if (this.#isPlaying()) {
+      this.transitionTo(GAME_STATES.PAUSE);
+    } else if (this.state === GAME_STATES.PAUSE) {
+      this.transitionTo(this.activeLevelId === 1 ? GAME_STATES.L1_PLAY : GAME_STATES.L2_PLAY);
+    }
+  }
+
+  handleEscape() {
+    if (this.state === GAME_STATES.CONTROLS) {
+      this.handleMenuAction("close-controls");
+    } else if (this.state === GAME_STATES.LEVEL_SELECT) {
+      this.transitionTo(GAME_STATES.MAIN_MENU);
+    } else {
+      this.togglePause();
+    }
   }
 
   handleMenuAction(action, level) {
     switch (action) {
       case "play-now":
         this.activeLevelId = 1;
-        this.transitionTo(GAME_STATES.L1_INTRO, {
-          levelConfig: this.#getPlaceholderIntro(1)
-        });
+        this.transitionTo(GAME_STATES.L1_INTRO, { levelConfig: getLevelConfig(1) });
         break;
       case "open-levels":
         this.menu.setLevel2Unlocked(this.level2Unlocked);
@@ -144,7 +281,7 @@ export class CeramicQuadrupoleGame {
         this.activeLevelId = level === 2 ? 2 : 1;
         this.transitionTo(
           this.activeLevelId === 1 ? GAME_STATES.L1_INTRO : GAME_STATES.L2_INTRO,
-          { levelConfig: this.#getPlaceholderIntro(this.activeLevelId) }
+          { levelConfig: getLevelConfig(this.activeLevelId) }
         );
         break;
       case "open-controls":
@@ -157,82 +294,407 @@ export class CeramicQuadrupoleGame {
         this.transitionTo(GAME_STATES.MAIN_MENU);
         break;
       case "begin-level":
+        this.loadLevel(this.activeLevelId);
         this.transitionTo(this.activeLevelId === 1 ? GAME_STATES.L1_PLAY : GAME_STATES.L2_PLAY);
         break;
       case "resume":
         this.transitionTo(this.activeLevelId === 1 ? GAME_STATES.L1_PLAY : GAME_STATES.L2_PLAY);
         break;
       case "restart":
-        this.transitionTo(this.activeLevelId === 1 ? GAME_STATES.L1_PLAY : GAME_STATES.L2_PLAY);
+        this.restartCurrentLevel();
         break;
       case "next-level":
         this.activeLevelId = 2;
-        this.transitionTo(GAME_STATES.L2_INTRO, {
-          levelConfig: this.#getPlaceholderIntro(2)
-        });
+        this.transitionTo(GAME_STATES.L2_INTRO, { levelConfig: getLevelConfig(2) });
         break;
       case "play-again":
         this.activeLevelId = 1;
-        this.transitionTo(GAME_STATES.L1_INTRO, {
-          levelConfig: this.#getPlaceholderIntro(1)
-        });
+        this.transitionTo(GAME_STATES.L1_INTRO, { levelConfig: getLevelConfig(1) });
         break;
       case "toggle-mute":
+        this.toggleMute();
         break;
       default:
         break;
     }
   }
 
-  #getPlaceholderIntro(levelId) {
-    if (levelId === 1) {
-      return {
-        id: 1,
-        kicker: "CHAMBER I",
-        name: "The First Firing",
-        intro: "Balance the ceramic quadrupole electrodes to steer charged cyan ions around the winding terracotta conduit.",
-        tips: [
-          { label: "SWITCH POLARITY", text: "Press Space to alternate N/S and E/W poles together." },
-          { label: "FINE CONTROL", text: "Click any electrode on the canvas to toggle it individually." },
-          { label: "MANAGE HEAT", text: "Every switch drains field energy and warms the kiln." }
-        ]
-      };
+  getActiveAssembly() {
+    return this.assemblies[this.activeAssemblyIndex] || this.assemblies[0] || null;
+  }
+
+  handleAlternatePolarity() {
+    if (!this.#isPlaying() || this.completionAnimTimer > 0) return;
+    const assembly = this.getActiveAssembly();
+    if (!assembly) return;
+
+    const res = this.levelConfig.resources;
+    if (this.energy < res.switchEnergyCost) {
+      this.showBanner("LOW FIELD ENERGY — Allow capacitors to recharge!", 1.4);
+      return;
     }
-    return {
-      id: 2,
-      kicker: "CHAMBER II",
-      name: "The Shadow Kiln",
-      intro: "Coordinate twin quadrupoles while outrunning your 3-second shadow echo and spreading thermal crack lines.",
-      tips: [
-        { label: "3-SECOND SHADOW", text: "An echo retraces your path 3 seconds behind you. Keep moving." },
-        { label: "THERMAL CRACKS", text: "Fissures telegraph with orange glow before splitting open." },
-        { label: "MULTI-NODES", text: "Press E or click a control node to focus its assembly." }
-      ]
-    };
+
+    if (assembly.alternateAll()) {
+      this.energy = Math.max(0, this.energy - res.switchEnergyCost);
+      this.temperature = Math.min(res.tempMax, this.temperature + res.switchHeat);
+      this.polaritySwitches += 1;
+      this.particles.spawnRing(assembly.x, assembly.y, "#3ff0ff", assembly.radius - 10);
+      this.#syncHud();
+    }
+  }
+
+  handleInteractNode() {
+    if (!this.#isPlaying() || this.completionAnimTimer > 0) return;
+    let closest = null;
+    let closestDist = 130;
+
+    this.assemblies.forEach((assembly, aIdx) => {
+      for (const node of assembly.controlNodes) {
+        const d = Math.hypot(this.player.x - node.x, this.player.y - node.y);
+        if (d < closestDist) {
+          closestDist = d;
+          closest = { assembly, aIdx, node };
+        }
+      }
+    });
+
+    if (closest) {
+      this.#selectAssembly(closest.aIdx, closest.node);
+      this.handleAlternatePolarity();
+      this.player.triggerInteract();
+    } else if (this.assemblies.length > 1) {
+      // Convenience fallback: cycle active assembly when far from a node.
+      this.#selectAssembly((this.activeAssemblyIndex + 1) % this.assemblies.length);
+      this.player.triggerInteract();
+    } else {
+      this.showBanner("Move closer to a control node (or click it) to interact.", 1.5);
+    }
+  }
+
+  #selectAssembly(index, node = null) {
+    this.activeAssemblyIndex = index;
+    this.assemblies.forEach((a, i) => {
+      a.active = i === index;
+      for (const n of a.controlNodes) {
+        n.selected = node ? n.id === node.id : false;
+      }
+    });
+    const target = this.assemblies[index];
+    if (target && node) {
+      target.triggerNodePulse(node);
+      this.particles.spawnRing(node.x, node.y, "#ffcf7d", 14);
+    }
+    this.#syncHud();
+  }
+
+  handlePointerMove(pt) {
+    if (!this.#isPlaying()) return;
+    for (const assembly of this.assemblies) {
+      assembly.hoveredPole = assembly.getPoleHit(pt.x, pt.y);
+    }
+  }
+
+  handleCanvasClick(pt) {
+    if (!this.#isPlaying() || this.completionAnimTimer > 0) return;
+    const res = this.levelConfig.resources;
+
+    for (let i = 0; i < this.assemblies.length; i++) {
+      const assembly = this.assemblies[i];
+      const pole = assembly.getPoleHit(pt.x, pt.y);
+      if (pole) {
+        if (this.energy < res.poleToggleEnergyCost) {
+          this.showBanner("LOW FIELD ENERGY — Recharging...", 1.2);
+          return;
+        }
+        this.#selectAssembly(i);
+        if (assembly.togglePole(pole)) {
+          this.energy = Math.max(0, this.energy - res.poleToggleEnergyCost);
+          this.temperature = Math.min(res.tempMax, this.temperature + res.poleToggleHeat);
+          this.polaritySwitches += 1;
+          const pos = assembly.getPolePositions()[pole];
+          this.particles.spawnBurst(pos.x, pos.y, {
+            count: 10,
+            color: assembly.poles[pole] > 0 ? "#ff9b4f" : "#6ec4ff",
+            speedMin: 40,
+            speedMax: 130
+          });
+          this.#syncHud();
+        }
+        return;
+      }
+
+      const node = assembly.getNodeHit(pt.x, pt.y);
+      if (node) {
+        this.#selectAssembly(i, node);
+        this.player.triggerInteract();
+        this.handleAlternatePolarity();
+        return;
+      }
+    }
+  }
+
+  showBanner(text, duration = 2.6) {
+    this.stageBannerText = text;
+    this.stageBannerTimer = duration;
+  }
+
+  triggerShake(strength = 4, duration = 0.22) {
+    this.shakeStrength = Math.max(this.shakeStrength, strength);
+    this.shakeTimer = Math.max(this.shakeTimer, duration);
+  }
+
+  #buildStats() {
+    return [
+      { label: "CAPTURES", value: `${this.captures}/${this.levelConfig.targetCaptures}` },
+      { label: "STABILITY", value: `${Math.round(this.stability)}%` },
+      { label: "TIME LEFT", value: formatClock(this.timeRemaining) },
+      { label: "SWITCHES", value: `${this.polaritySwitches}` }
+    ];
+  }
+
+  #triggerGameOver(reason) {
+    this.triggerShake(8, 0.4);
+    this.transitionTo(GAME_STATES.GAME_OVER, {
+      reason,
+      stats: this.#buildStats()
+    });
+  }
+
+  #triggerLevelComplete() {
+    const stats = this.#buildStats();
+    if (this.activeLevelId === 1) {
+      const newlyUnlocked = !this.level2Unlocked;
+      this.level2Unlocked = true;
+      this.#saveUnlockState();
+      this.menu.setLevel2Unlocked(true);
+      this.transitionTo(newlyUnlocked ? GAME_STATES.L2_UNLOCK : GAME_STATES.L1_VICTORY, {
+        stats
+      });
+    } else {
+      this.transitionTo(GAME_STATES.VICTORY, { stats });
+    }
   }
 
   update(dt) {
     this.ambientTime += dt;
-    this.particles.update(dt, this.activeLevelId === 2 ? 0.48 : 0.22);
+    const cfg = this.levelConfig;
+    const heatRatio = Math.max(
+      0,
+      Math.min(1, (this.temperature - cfg.resources.tempMin) / (cfg.resources.tempMax - cfg.resources.tempMin))
+    );
+    this.particles.update(dt, this.#isPlaying() ? heatRatio : 0.24);
+
+    if (this.shakeTimer > 0) {
+      this.shakeTimer = Math.max(0, this.shakeTimer - dt);
+      if (this.shakeTimer === 0) this.shakeStrength = 0;
+    }
+
+    if (!this.#isPlaying()) return;
+
+    this.simTime += dt;
+    if (this.stageBannerTimer > 0) {
+      this.stageBannerTimer = Math.max(0, this.stageBannerTimer - dt);
+    }
+
+    for (const assembly of this.assemblies) {
+      assembly.update(dt);
+    }
+
+    // Play a short celebratory resonance animation before transitioning to Victory.
+    if (this.completionAnimTimer > 0) {
+      this.completionAnimTimer -= dt;
+      if (this.completionAnimTimer <= 0) {
+        this.#triggerLevelComplete();
+      }
+      return;
+    }
+
+    // 1. Update player avatar
+    const moveVec = this.controls.getMovementVector();
+    this.player.update(dt, moveVec, this.simTime, cfg.bounds);
+
+    // 2. Resource regeneration, cooling, and countdown
+    const res = cfg.resources;
+    this.timeRemaining = Math.max(0, this.timeRemaining - dt);
+    this.energy = Math.min(100, this.energy + res.energyRegen * dt);
+    const coolTarget = res.ambientTemp + this.stageIndex * 22;
+    if (this.temperature > coolTarget) {
+      this.temperature = Math.max(coolTarget, this.temperature - res.coolingRate * dt);
+    }
+
+    const warnings = [];
+    if (this.temperature >= res.overheatThreshold) {
+      this.stability -= res.overheatStabilityDrain * dt;
+      warnings.push(`KILN OVERHEATING (${Math.round(this.temperature)}°C)`);
+    }
+    if (this.stability <= 30) {
+      warnings.push("CRITICAL ION STABILITY");
+    }
+    if (this.energy <= 20) {
+      warnings.push("FIELD ENERGY DEPLETED");
+    }
+
+    // 3. Stage ion spawning
+    const currentStage = cfg.stages[this.stageIndex];
+    const firstDir = getFirstSegmentDirection(cfg.tube);
+    const spawned = this.ions.tickSpawner(dt, currentStage, cfg.source, firstDir);
+    if (spawned) {
+      this.particles.spawnBurst(cfg.source.x, cfg.source.y, {
+        count: 6,
+        color: "#6ff7ff",
+        speedMin: 25,
+        speedMax: 75,
+        lifeMax: 0.35
+      });
+    }
+
+    // 4. Integrate ion motion, quadrupole fields, tube collision, and collection
+    this.activeForceLines.length = 0;
+    const energyRatio = this.energy / 100;
+    const flowSpeed = currentStage?.ionSpeed ?? 115;
+
+    for (let i = this.ions.ions.length - 1; i >= 0; i--) {
+      const ion = this.ions.ions[i];
+      const field = computeQuadrupoleFieldForce(ion, this.assemblies, energyRatio);
+      if (field.activeLines.length > 0) {
+        this.activeForceLines.push(...field.activeLines);
+      }
+
+      integrateIonMotion(ion, dt, cfg.tube, field, flowSpeed);
+      this.ions.recordTrail(ion);
+
+      const hit = resolveIonTubeCollision(ion, cfg.tube, cfg.tubeHalfWidth, 0.62);
+      if (hit.collided && ion.hitCooldown <= 0 && hit.impactSpeed > 26) {
+        ion.hitCooldown = 0.28;
+        ion.wallHits += 1;
+        this.wallCollisions += 1;
+        this.stability = Math.max(0, this.stability - res.wallHitStabilityLoss);
+        this.particles.spawnBurst(hit.contactX, hit.contactY, {
+          count: 7,
+          color: "#ff9b48",
+          speedMin: 40,
+          speedMax: 120,
+          lifeMax: 0.4
+        });
+        this.triggerShake(2.2, 0.1);
+      }
+
+      if (circlesOverlap(ion, cfg.collector, 6)) {
+        this.ions.ions.splice(i, 1);
+        this.ions.triggerCollectorPulse();
+        this.captures += 1;
+        this.stability = Math.min(100, this.stability + 2.2);
+        this.particles.spawnBurst(cfg.collector.x, cfg.collector.y, {
+          count: 16,
+          color: "#4bf5ff",
+          speedMin: 55,
+          speedMax: 195
+        });
+        this.particles.spawnRing(cfg.collector.x, cfg.collector.y, "#ffcf7d", 24);
+        this.#checkStageAdvance();
+        continue;
+      }
+
+      if (ion.age > ion.maxAge || ion.wallHits >= 9) {
+        this.ions.ions.splice(i, 1);
+        this.stability = Math.max(0, this.stability - 6);
+        this.particles.spawnBurst(ion.x, ion.y, {
+          count: 10,
+          color: "#ff5a36",
+          speedMin: 40,
+          speedMax: 130
+        });
+      }
+    }
+
+    this.warningMessage = warnings[0] || "";
+    this.#syncHud();
+
+    // 5. Check failure conditions
+    if (this.stability <= 0) {
+      this.#triggerGameOver("Ion stability collapsed to zero inside the chamber.");
+    } else if (this.temperature >= res.tempMax) {
+      this.#triggerGameOver("Critical kiln overheat cracked the ceramic containment vessel.");
+    } else if (this.timeRemaining <= 0) {
+      this.#triggerGameOver("Time expired before all required ions were collected.");
+    }
+  }
+
+  #checkStageAdvance() {
+    const cfg = this.levelConfig;
+    if (this.captures >= cfg.targetCaptures) {
+      this.completionAnimTimer = 1.25;
+      this.ions.ions.length = 0;
+      this.particles.spawnRing(cfg.collector.x, cfg.collector.y, "#3ff0ff", 18);
+      this.particles.spawnRing(cfg.collector.x, cfg.collector.y, "#ffcf7d", 42);
+      this.particles.spawnBurst(cfg.collector.x, cfg.collector.y, {
+        count: 36,
+        color: "#76fbff",
+        speedMin: 80,
+        speedMax: 290,
+        lifeMax: 1.0
+      });
+      this.showBanner("CHAMBER STABILIZED — Firing Complete!", 1.4);
+      return;
+    }
+
+    const stage = cfg.stages[this.stageIndex];
+    if (stage && this.captures >= stage.capturesRequired && this.stageIndex < cfg.stages.length - 1) {
+      this.stageIndex += 1;
+      const next = cfg.stages[this.stageIndex];
+      this.showBanner(next.message || `Stage ${this.stageIndex + 1}: ${next.name}`, 3.2);
+      this.particles.spawnRing(cfg.source.x, cfg.source.y, "#ffcf7d", 22);
+    }
+  }
+
+  #syncHud() {
+    const cfg = this.levelConfig;
+    const active = this.getActiveAssembly();
+    this.hud.update({
+      levelId: cfg.id,
+      levelName: cfg.name,
+      stageIndex: Math.min(this.stageIndex + 1, cfg.stages.length),
+      totalStages: cfg.stages.length,
+      captures: this.captures,
+      targetCaptures: cfg.targetCaptures,
+      timeRemaining: this.timeRemaining,
+      stability: this.stability,
+      energy: this.energy,
+      temperature: this.temperature,
+      tempMin: cfg.resources.tempMin,
+      tempMax: cfg.resources.tempMax,
+      activeNodeLabel: active?.label || "NODE A",
+      poles: active?.getPoleSnapshot(),
+      warning: this.warningMessage
+    });
   }
 
   render() {
     const { ctx, width, height, ambientTime } = this;
-    const backdrop = this.activeLevelId === 2 && this.state.startsWith("L2")
+    const inGameScene =
+      this.#isPlaying() ||
+      this.state === GAME_STATES.PAUSE ||
+      this.state === GAME_STATES.GAME_OVER ||
+      this.state === GAME_STATES.L1_VICTORY ||
+      this.state === GAME_STATES.L2_UNLOCK ||
+      this.state === GAME_STATES.VICTORY ||
+      (this.state === GAME_STATES.CONTROLS && this.previousState === GAME_STATES.PAUSE);
+
+    ctx.save();
+    if (this.shakeTimer > 0 && this.shakeStrength > 0) {
+      const ox = (Math.random() - 0.5) * this.shakeStrength * 2;
+      const oy = (Math.random() - 0.5) * this.shakeStrength * 2;
+      ctx.translate(ox, oy);
+    }
+
+    const backdrop = this.levelConfig.theme === "kiln2" && inGameScene
       ? this.backdrops.kiln2
       : this.backdrops.kiln1;
     ctx.drawImage(backdrop, 0, 0, width, height);
 
-    // Subtle breathing thermal wash
+    // Subtle breathing thermal glaze wash
     const breathe = 0.05 + 0.03 * Math.sin(ambientTime * 1.4);
-    const glow = ctx.createRadialGradient(
-      width * 0.5,
-      height * 0.5,
-      80,
-      width * 0.5,
-      height * 0.5,
-      width * 0.56
-    );
+    const glow = ctx.createRadialGradient(width * 0.5, height * 0.5, 80, width * 0.5, height * 0.5, width * 0.56);
     glow.addColorStop(0, `rgba(255, 134, 48, ${breathe})`);
     glow.addColorStop(1, "rgba(0, 0, 0, 0)");
     ctx.fillStyle = glow;
@@ -240,27 +702,88 @@ export class CeramicQuadrupoleGame {
 
     this.particles.renderEmbers(ctx, 1);
 
-    // Decorative rotating ceramic reticle in menu states
-    if (this.state === GAME_STATES.MAIN_MENU || this.state === GAME_STATES.LEVEL_SELECT) {
-      ctx.save();
-      ctx.translate(width / 2, height / 2);
-      ctx.rotate(ambientTime * 0.08);
-      ctx.strokeStyle = "rgba(63, 240, 255, 0.14)";
-      ctx.lineWidth = 1.6;
-      for (let i = 0; i < 4; i++) {
-        ctx.rotate(Math.PI / 2);
-        ctx.beginPath();
-        ctx.arc(0, 0, 250, -0.45, 0.45);
-        ctx.stroke();
-        ctx.fillStyle = i % 2 === 0 ? "rgba(255, 128, 56, 0.42)" : "rgba(75, 168, 255, 0.42)";
-        ctx.beginPath();
-        ctx.arc(250, 0, 6, 0, Math.PI * 2);
-        ctx.fill();
+    if (inGameScene) {
+      const cfg = this.levelConfig;
+      renderCeramicTube(ctx, cfg.tube, cfg.tubeHalfWidth, cfg.theme);
+      this.ions.renderEmitterAndCollector(ctx, cfg.source, cfg.collector, this.simTime);
+
+      // Active Coulomb field interaction lines
+      if (this.activeForceLines.length > 0) {
+        ctx.save();
+        for (const line of this.activeForceLines) {
+          ctx.strokeStyle = line.repulsive
+            ? "rgba(255, 146, 68, 0.36)"
+            : "rgba(75, 188, 255, 0.42)";
+          ctx.lineWidth = 1.6;
+          ctx.setLineDash([4, 5]);
+          ctx.beginPath();
+          ctx.moveTo(line.x1, line.y1);
+          ctx.lineTo(line.x2, line.y2);
+          ctx.stroke();
+        }
+        ctx.setLineDash([]);
+        ctx.restore();
       }
-      ctx.restore();
+
+      for (const assembly of this.assemblies) {
+        assembly.render(ctx, this.simTime);
+      }
+
+      this.ions.renderIons(ctx);
+      this.player.render(ctx);
+
+      if (this.stageBannerTimer > 0 && this.#isPlaying()) {
+        this.#renderStageBanner(ctx, this.stageBannerText, Math.min(1, this.stageBannerTimer * 1.8));
+      }
+    } else {
+      this.#renderMenuReticle(ctx, width, height, ambientTime);
     }
 
     this.particles.renderParticles(ctx);
+    ctx.restore();
+  }
+
+  #renderMenuReticle(ctx, width, height, t) {
+    ctx.save();
+    ctx.translate(width / 2, height / 2);
+    ctx.rotate(t * 0.08);
+    ctx.strokeStyle = "rgba(63, 240, 255, 0.14)";
+    ctx.lineWidth = 1.8;
+    for (let i = 0; i < 4; i++) {
+      ctx.rotate(Math.PI / 2);
+      ctx.beginPath();
+      ctx.arc(0, 0, 248, -0.45, 0.45);
+      ctx.stroke();
+      ctx.fillStyle = i % 2 === 0 ? "rgba(255, 128, 56, 0.46)" : "rgba(75, 168, 255, 0.46)";
+      ctx.beginPath();
+      ctx.arc(248, 0, 7, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.restore();
+  }
+
+  #renderStageBanner(ctx, text, alpha) {
+    ctx.save();
+    ctx.globalAlpha = Math.max(0, Math.min(1, alpha));
+    ctx.font = '600 14px "Segoe UI", system-ui, sans-serif';
+    const textW = ctx.measureText(text).width;
+    const boxW = Math.min(this.width - 80, textW + 44);
+    const x = (this.width - boxW) / 2;
+    const y = 96;
+
+    ctx.fillStyle = "rgba(20, 14, 11, 0.86)";
+    ctx.strokeStyle = "rgba(255, 186, 94, 0.6)";
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.roundRect(x, y, boxW, 34, 17);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.fillStyle = "#ffe5be";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText(text, this.width / 2, y + 17);
+    ctx.restore();
   }
 
   destroy() {
@@ -269,6 +792,8 @@ export class CeramicQuadrupoleGame {
       window.cancelAnimationFrame(this.rafId);
       this.rafId = null;
     }
+    this.controls.destroy();
+    this.hud.destroy();
     this.menu.destroy();
   }
 }
